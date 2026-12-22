@@ -162,6 +162,10 @@ input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;bac
   font-family:var(--font-d);font-weight:800;font-size:19px;text-shadow:0 2px 14px rgba(0,0,0,.45)}
 .tpl-card b{display:block;font-size:14.5px}.tpl-card span{font-size:12.5px;color:var(--muted)}
 .proj-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+.proj-del{position:absolute;top:8px;left:8px;width:26px;height:26px;border-radius:8px;background:rgba(10,12,17,.72);border:1px solid var(--border2);color:var(--muted);font-size:16px;line-height:1;display:flex;align-items:center;justify-content:center;opacity:0;transition:.16s}
+.proj-card{position:relative}
+.proj-card:hover .proj-del,.proj-card:focus-within .proj-del{opacity:1}
+.proj-del:hover{color:#fff;background:var(--error);border-color:var(--error)}
 .proj-card{border:1px solid var(--border);background:var(--panel);border-radius:16px;overflow:hidden;text-align:start;padding:0;transition:.2s}
 .proj-card:hover{border-color:var(--border2);transform:translateY(-3px)}
 .proj-card img{height:140px;width:100%;object-fit:cover;background:#0d1017}
@@ -685,7 +689,7 @@ button.hud-chip:hover{color:var(--text);border-color:var(--accent)}
     <button class="icon-btn" id="back-home" data-tip="العودة للرئيسية"><svg class="ic"><use href="#i-home"/></svg></button>
     <div class="logo-mini"><div class="logo-mark"><svg class="ic"><use href="#i-aperture"/></svg></div><b>PIXORA</b></div>
     <input class="proj-name" id="proj-name" type="text" value="مشروع بدون عنوان" aria-label="اسم المشروع">
-    <span class="save-state"><i></i><span id="save-txt">محفوظ في الجلسة</span></span>
+    <span class="save-state"><i></i><span id="save-txt">محفوظ على جهازك</span></span>
     <div class="sep"></div>
     <button class="icon-btn" id="btn-undo" data-tip="تراجع" data-key="Ctrl+Z"><svg class="ic"><use href="#i-undo"/></svg></button>
     <button class="icon-btn" id="btn-redo" data-tip="إعادة" data-key="Ctrl+Shift+Z"><svg class="ic"><use href="#i-redo"/></svg></button>
@@ -1148,7 +1152,7 @@ function pushHistory(label){
   S.history.push(snapshot(label));
   if(S.history.length>28)S.history.shift();
   S.histIdx=S.history.length-1;
-  updateUndoBtns();renderHistoryPanel();markSaved();
+  updateUndoBtns();renderHistoryPanel();markPending();schedulePersist();
 }
 async function restoreSnapshot(snap){
   S.doc.w=snap.w;S.doc.h=snap.h;
@@ -1172,7 +1176,8 @@ function updateUndoBtns(){
   $("#btn-undo").disabled=S.histIdx<=0;
   $("#btn-redo").disabled=S.histIdx>=S.history.length-1;
 }
-function markSaved(){$("#save-txt").textContent="محفوظ في الجلسة · "+new Date().toLocaleTimeString("ar-EG",{hour:"2-digit",minute:"2-digit"});}
+function markPending(){const el=$("#save-txt");if(el)el.textContent="جارٍ الحفظ على جهازك…";}
+function markSaved(){$("#save-txt").textContent="محفوظ على جهازك · "+new Date().toLocaleTimeString("ar-EG",{hour:"2-digit",minute:"2-digit"});}
 </script>
 
 <script>
@@ -1184,6 +1189,7 @@ function openEditor(){
 }
 function goHome(){
   saveProjectToSession();
+  persistProject().catch(()=>{});
   S.view="home";
   $("#view-editor").hidden=true;$("#view-home").hidden=false;
   renderProjects();
@@ -1193,7 +1199,7 @@ function initDoc(w,h,name){
   S.layers=[];S.adj=Object.assign({},ADJ_DEFAULTS);
   S.curve=[0,.25,.5,.75,1];
   for(const k in S.hsl)S.hsl[k]=[0,0,0];
-  S.history=[];S.histIdx=-1;S.selection=null;S.cropRect=null;S.baOn=false;S.cloneSrc=null;
+  S.history=[];S.histIdx=-1;S.selection=null;S.cropRect=null;S.baOn=false;S.cloneSrc=null;S.projectId=null;
   $("#ba-wrap").hidden=true;
   $("#proj-name").value=name;
   $("#hud-size").textContent=S.doc.w+" × "+S.doc.h;
@@ -1300,6 +1306,95 @@ function renderShapeLayer(l){
   else if(p.kind==="line"){ctx.moveTo(p.x,p.y);ctx.lineTo(p.x+p.w,p.y+p.h);}
   else if(p.kind==="triangle"){ctx.moveTo(x+w/2,y);ctx.lineTo(x+w,y+h);ctx.lineTo(x,y+h);ctx.closePath();}
   if(p.fill&&p.kind!=="line")ctx.fill();else ctx.stroke();
+}
+
+/* ================= persistent storage (IndexedDB) ================= */
+const PX_DB="pixora-studio", PX_STORE="projects", PX_META="meta";
+let pxDbPromise=null;
+function pxDb(){
+  if(pxDbPromise)return pxDbPromise;
+  pxDbPromise=new Promise((res,rej)=>{
+    if(!window.indexedDB)return rej(new Error("no indexeddb"));
+    const r=indexedDB.open(PX_DB,1);
+    r.onupgradeneeded=()=>{const db=r.result;
+      if(!db.objectStoreNames.contains(PX_STORE))db.createObjectStore(PX_STORE,{keyPath:"id"});
+      if(!db.objectStoreNames.contains(PX_META))db.createObjectStore(PX_META,{keyPath:"k"});};
+    r.onsuccess=()=>res(r.result);r.onerror=()=>{pxDbPromise=null;rej(r.error);};
+  });
+  return pxDbPromise;
+}
+function pxSaveProject(rec,meta){
+  return pxDb().then(db=>new Promise((res,rej)=>{
+    let done=false,fin=v=>{if(!done){done=true;res(v);}};
+    const t=db.transaction([PX_STORE,PX_META],"readwrite");
+    const r1=t.objectStore(PX_STORE).put(rec);
+    t.objectStore(PX_META).put(meta);
+    r1.onsuccess=()=>fin(true);
+    t.oncomplete=()=>fin(true);
+    t.onerror=()=>{if(!done){done=true;rej(t.error||new Error("idb error"));}};
+    t.onabort=()=>{if(!done){done=true;rej(t.error||new Error("idb abort"));}};
+  }));
+}
+function pxPut(store,val){return pxDb().then(db=>new Promise((res,rej)=>{
+  const t=db.transaction(store,"readwrite");t.objectStore(store).put(val);
+  t.oncomplete=()=>res(true);t.onerror=()=>rej(t.error);}));}
+function pxAll(store){return pxDb().then(db=>new Promise((res,rej)=>{
+  const t=db.transaction(store,"readonly"),q=t.objectStore(store).getAll();
+  q.onsuccess=()=>res(q.result||[]);q.onerror=()=>rej(q.error);}));}
+function pxDel(id){return pxDb().then(db=>new Promise((res,rej)=>{
+  const t=db.transaction(PX_STORE,"readwrite");t.objectStore(PX_STORE).delete(id);
+  t.oncomplete=()=>res(true);t.onerror=()=>rej(t.error);}));}
+let pxSaveTimer=null, pxSaving=false;
+function schedulePersist(){
+  if(pxSaving)return;
+  clearTimeout(pxSaveTimer);
+  pxSaveTimer=setTimeout(()=>{persistProject().catch(()=>{});},1200);
+}
+async function persistProject(){
+  if(!S.doc||!S.layers.length)return;
+  if(pxSaving)return;
+  pxSaving=true;
+  try{
+    const id=S.projectId||uid();S.projectId=id;
+    const nameEl=$("#proj-name");
+    const name=((nameEl&&nameEl.value)||S.doc.name||"مشروع").trim();
+    const thumbC=mkCanvas(360,Math.max(1,Math.round(360*S.doc.h/S.doc.w)));
+    thumbC.getContext("2d").drawImage(compositeCanvas(true),0,0,thumbC.width,thumbC.height);
+    const rec={id:id,name:name,w:S.doc.w,h:S.doc.h,updated:Date.now(),
+      thumb:thumbC.toDataURL("image/jpeg",0.82),snap:snapshot("مشروع")};
+    const entry={id:id,name:name,w:S.doc.w,h:S.doc.h,updated:new Date(rec.updated),thumb:rec.thumb,snap:rec.snap};
+    const i=S.projects.findIndex(x=>x.id===id);
+    if(i>=0)S.projects[i]=entry;else S.projects.unshift(entry);
+    try{
+      await pxSaveProject(rec,{k:"last",v:{projectId:id,editing:S.view==="editor"}});
+      markSaved();
+    }catch(e){
+      const el=$("#save-txt");if(el)el.textContent="الحفظ التلقائي غير متاح في هذا المتصفح";
+    }
+  }finally{pxSaving=false;}
+}
+async function deleteProject(id){
+  S.projects=S.projects.filter(p=>p.id!==id);
+  if(S.projectId===id)S.projectId=null;
+  try{await pxDel(id);}catch(e){}
+  renderProjects();
+  toast("تم حذف المشروع من جهازك");
+}
+async function loadPersistedProjects(){
+  try{
+    const rows=await pxAll(PX_STORE);
+    if(rows&&rows.length){
+      S.projects=rows.sort((a,b)=>b.updated-a.updated).map(r=>({id:r.id,name:r.name,w:r.w,h:r.h,
+        updated:new Date(r.updated),thumb:r.thumb,snap:r.snap}));
+      renderProjects();
+    }
+    const meta=await pxAll(PX_META);
+    const last=(meta.find(m=>m.k==="last")||{}).v;
+    if(last&&last.projectId&&last.editing&&S.projects.some(p=>p.id===last.projectId)){
+      await openProject(last.projectId);
+      toast("استعدنا مشروعك بعد تحديث الصفحة — تعديلاتك محفوظة على جهازك");
+    }
+  }catch(e){}
 }
 function saveProjectToSession(){
   if(!S.doc||!S.layers.length)return;
@@ -2989,16 +3084,18 @@ function bindStudios(root){
   });
 }
 function renderProjects(){
-  const card=p=>'<button class="proj-card" data-proj="'+p.id+'"><img src="'+p.thumb+'" alt="">'+
+  const card=p=>'<div class="proj-card" role="button" tabindex="0" data-proj="'+p.id+'"><img src="'+p.thumb+'" alt="">'+
     "<div><b>"+escapeHtml(p.name)+"</b><span>"+p.w+" × "+p.h+" · "+
-    p.updated.toLocaleTimeString("ar-EG",{hour:"2-digit",minute:"2-digit"})+"</span></div></button>";
-  const empty='<div class="empty">'+icon("folder")+"<b>لا توجد مشاريع بعد</b><br>ارفع صورة أو ابدأ من قالب، وسيظهر مشروعك هنا خلال الجلسة.</div>";
+    p.updated.toLocaleTimeString("ar-EG",{hour:"2-digit",minute:"2-digit"})+"</span></div>"+
+    '<button class="proj-del" data-del="'+p.id+'" title="حذف المشروع" aria-label="حذف المشروع">×</button></div>';
+  const empty='<div class="empty">'+icon("folder")+"<b>لا توجد مشاريع بعد</b><br>ارفع صورة أو ابدأ من قالب، وسيُحفظ مشروعك تلقائيًا على جهازك ويظهر هنا.</div>";
   const recent=$("#recent-wrap"), all=$("#projects-wrap");
   if(recent)recent.innerHTML=S.projects.length?
     '<div class="proj-grid">'+S.projects.slice(0,4).map(card).join("")+"</div>":empty;
   if(all)all.innerHTML=S.projects.length?
     '<div class="proj-grid">'+S.projects.map(card).join("")+"</div>":empty;
-  $$("[data-proj]").forEach(b=>b.onclick=()=>openProject(b.dataset.proj));
+  $$("[data-proj]").forEach(b=>{b.onclick=e=>{if(e.target.closest("[data-del]"))return;openProject(b.dataset.proj);};b.onkeydown=e=>{if(e.key==="Enter")openProject(b.dataset.proj);};});
+  $$("[data-del]").forEach(b=>b.onclick=e=>{e.stopPropagation();deleteProject(b.dataset.del);});
 }
 function renderHome(){
   $("#side-nav").innerHTML=NAV.map(n=>
@@ -3288,6 +3385,7 @@ buildToolrail();
 bindStage();
 bindGlobal();
 showPage("home");
+loadPersistedProjects();
 </script>
 </body>
 </html>
